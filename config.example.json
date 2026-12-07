@@ -1,14 +1,31 @@
 {
-  "region": "US",
+  "region": "PK",
   "movies": [
-    { "title": "Example movie", "releases": ["cinema", "digital"] }
+    {
+      "title": "Example movie",
+      "releases": [
+        "cinema",
+        "digital"
+      ]
+    }
   ],
   "shows": [
     {
       "title": "Example series",
       "seasons": [
-        { "seasonNumber": 2, "seasonName": "Season 2" }
+        {
+          "seasonNumber": 2,
+          "seasonName": "Season 2"
+        }
       ]
+    }
+  ],
+  "mobiles": [
+    {
+      "model": "Xiaomi 18 Pro",
+      "brand": "Xiaomi",
+      "market": "PK",
+      "whatmobileSlug": "Xiaomi_18-Pro"
     }
   ],
   "ntfy": {

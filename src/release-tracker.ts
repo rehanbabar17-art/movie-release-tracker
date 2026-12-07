@@ -4,15 +4,34 @@ import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3
 type Movie = { title?: string; name?: string; tmdbId?: number | null; tmdb_id?: number | null; releases?: Array<'cinema' | 'digital'> };
 type SeasonRequest = number | { seasonNumber?: number; seasonName?: string; number?: number; name?: string };
 type Show = { title?: string; name?: string; tmdbId?: number | null; tmdb_id?: number | null; seasons?: SeasonRequest[]; seasonNumber?: number; seasonName?: string };
-type Config = { region: string; ntfy?: { server?: string; topic?: string }; movies: Movie[]; shows: Show[] };
-type Release = { id: string; title: string; kind: 'cinema' | 'digital' | 'episode' | 'season'; date: string; detail: string; url: string };
+type MobileEntry = {
+  model?: string;
+  title?: string;
+  name?: string;
+  brand?: string;
+  market?: 'PK';
+  whatmobileSlug?: string;
+  whatmobileUrl?: string;
+  priceoyeUrl?: string;
+  expectedPricePkr?: number | null;
+  officialPricePkr?: number | null;
+  pakistanStatus?: 'coming_soon' | 'announced' | 'launched_pk';
+  launchDate?: string | null;
+};
+type Config = { region: string; ntfy?: { server?: string; topic?: string }; movies: Movie[]; shows: Show[]; mobiles?: MobileEntry[] };
+type Release = { id: string; title: string; kind: 'cinema' | 'digital' | 'episode' | 'season' | 'mobile_pk'; date: string; detail: string; url: string };
 type TrackedStatus = {
   title: string;
-  kind: 'movie' | 'tv';
+  kind: 'movie' | 'tv' | 'mobile';
   tmdbId: number | null;
   upcomingCount: number;
   latestDate: string | null;
   status: string;
+  market?: 'PK';
+  pakistanStatus?: 'coming_soon' | 'announced' | 'launched_pk';
+  expectedPricePkr?: number | null;
+  officialPricePkr?: number | null;
+  url?: string;
 };
 type State = { checkedAt?: string; releases: Release[]; notified: string[]; tracked?: TrackedStatus[] };
 
@@ -252,7 +271,6 @@ function collectMovieEntries(
   };
 
   let picked: Release[] = [];
-  // 1. Prefer the highest-priority country with upcoming cinema/digital dates (even >30 days out)
   for (const bucket of orderedCountries) {
     const items = extractFromBucket(bucket, false);
     if (items.some(i => i.date >= today)) {
@@ -260,7 +278,6 @@ function collectMovieEntries(
       break;
     }
   }
-  // 2. Fallback: check Premiere (type 1) upcoming dates across ordered countries
   if (!picked.some(i => i.date >= today)) {
     for (const bucket of orderedCountries) {
       const items = extractFromBucket(bucket, true);
@@ -270,7 +287,6 @@ function collectMovieEntries(
       }
     }
   }
-  // 3. Fallback: if no upcoming dates yet in release_dates, keep historical cinema/digital from preferred country
   if (!picked.length) {
     for (const bucket of orderedCountries) {
       const items = extractFromBucket(bucket, false);
@@ -280,7 +296,6 @@ function collectMovieEntries(
       }
     }
   }
-  // 4. Fallback: use TMDB movie's primary release_date if no upcoming release_dates entry exists yet
   const primaryDate = dateOnly(movieInfo.release_date);
   if (primaryDate && (!picked.some(i => i.date >= today) || (primaryDate >= today && !picked.some(i => i.date === primaryDate)))) {
     picked.push({
@@ -303,6 +318,230 @@ function collectMovieEntries(
   return { releases: deduped, latestDate, upcomingCount };
 }
 
+// ---------- Pakistan-Only Mobile Release Checking (WhatMobile PK + PriceOye PK + Google News PK) ----------
+
+function mobileSlugKey(model: string): string {
+  return normalizedTitle(model).replace(/\s+/g, '-');
+}
+
+function inferMobileBrand(model: string, explicitBrand?: string): string {
+  if (explicitBrand?.trim()) return explicitBrand.trim();
+  const clean = model.trim();
+  if (/^iphone\b/i.test(clean)) return 'Apple';
+  if (/^galaxy\b/i.test(clean)) return 'Samsung';
+  if (/^(redmi|poco)\b/i.test(clean)) return 'Xiaomi';
+  return clean.split(/\s+/)[0] || 'Mobile';
+}
+
+function buildWhatMobileCandidateSlugs(model: string, brand: string): string[] {
+  const clean = model.trim().replace(/\s+/g, ' ');
+  const brandLower = brand.toLowerCase();
+  const withoutBrand = clean.toLowerCase().startsWith(brandLower + ' ')
+    ? clean.slice(brand.length).trim()
+    : clean;
+  const hyphenRest = withoutBrand.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '');
+  const titleBrand = brand.charAt(0).toUpperCase() + brand.slice(1);
+  const fullUnderscore = clean.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '');
+  return [...new Set([`${titleBrand}_${hyphenRest}`, `${brand}_${hyphenRest}`, fullUnderscore].filter(Boolean))];
+}
+
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function containsExactModel(text: string, model: string): boolean {
+  const normText = ` ${normalizedTitle(text)} `;
+  const normModel = normalizedTitle(model);
+  if (!normModel) return false;
+  const re = new RegExp(`\\b${escapeRegex(normModel)}\\b(?!\\s+(?:max|ultra|plus|mini|lite|pro|fe|5g|4g)\\b)`, 'i');
+  return re.test(normText);
+}
+
+const MONTHS: Record<string, string> = {
+  january: '01', jan: '01',
+  february: '02', feb: '02',
+  march: '03', mar: '03',
+  april: '04', apr: '04',
+  may: '05',
+  june: '06', jun: '06',
+  july: '07', jul: '07',
+  august: '08', aug: '08',
+  september: '09', sep: '09', sept: '09',
+  october: '10', oct: '10',
+  november: '11', nov: '11',
+  december: '12', dec: '12'
+};
+
+function parseExplicitCalendarDate(text: string): string | null {
+  const iso = text.match(/\b(202[6-9]|203\d)-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\b/);
+  if (iso) return iso[0];
+
+  const mdy = text.match(/\b(January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(202[6-9]|203\d)\b/i);
+  if (mdy) {
+    const m = MONTHS[mdy[1].toLowerCase()];
+    const d = mdy[2].padStart(2, '0');
+    if (m) return `${mdy[3]}-${m}-${d}`;
+  }
+
+  const dmy = text.match(/\b(\d{1,2})(?:st|nd|rd|th)?\s+(January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec),?\s+(202[6-9]|203\d)\b/i);
+  if (dmy) {
+    const m = MONTHS[dmy[2].toLowerCase()];
+    const d = dmy[1].padStart(2, '0');
+    if (m) return `${dmy[3]}-${m}-${d}`;
+  }
+  return null;
+}
+
+type WhatMobileResult = {
+  url: string;
+  title: string;
+  isComingSoon: boolean;
+  expectedPricePkr: number | null;
+  officialPricePkr: number | null;
+};
+
+async function fetchWhatMobilePage(url: string): Promise<WhatMobileResult | null> {
+  try {
+    const res = await fetch(url, { headers: { 'user-agent': 'Mozilla/5.0' } });
+    if (!res.ok) return null;
+    const html = await res.text();
+    const title = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1]?.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() || '';
+    if (!title) return null;
+    const h1Idx = html.search(/<h1\b/i);
+    const block = (h1Idx >= 0 ? html.slice(h1Idx, h1Idx + 1200) : html.slice(0, 2500))
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const isComingSoon = /\bcoming\s*soon\b/i.test(block) || /\bexpected\s*rs\.?/i.test(block);
+    const expMatch = block.match(/Expected\s*Rs\.?\s*([\d,]+)/i);
+    const offMatch = !isComingSoon ? block.match(/Rs\.?\s*([\d,]+)/i) : null;
+    let ldPrice: number | null = null;
+    for (const m of html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/gi)) {
+      try {
+        const obj = JSON.parse(m[1]);
+        if (obj['@type'] === 'Product' && obj.offers) {
+          const p = Number(obj.offers.Price ?? obj.offers.price);
+          if (Number.isFinite(p) && p > 0) ldPrice = p;
+        }
+      } catch {
+        // ignore invalid json-ld
+      }
+    }
+    const expectedPricePkr = isComingSoon ? (expMatch ? Number(expMatch[1].replace(/,/g, '')) : ldPrice) : null;
+    const officialPricePkr = !isComingSoon ? (offMatch ? Number(offMatch[1].replace(/,/g, '')) : ldPrice) : null;
+    return { url, title, isComingSoon, expectedPricePkr, officialPricePkr };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveWhatMobileMobile(model: string, brand: string, entry: MobileEntry): Promise<WhatMobileResult | null> {
+  if (entry.whatmobileUrl) {
+    const direct = await fetchWhatMobilePage(entry.whatmobileUrl);
+    if (direct && containsExactModel(direct.title, model)) return direct;
+  }
+  if (entry.whatmobileSlug) {
+    const slugRes = await fetchWhatMobilePage(`https://www.whatmobile.com.pk/${entry.whatmobileSlug.replace(/^\//, '')}`);
+    if (slugRes && containsExactModel(slugRes.title, model)) return slugRes;
+  }
+  for (const candidateSlug of buildWhatMobileCandidateSlugs(model, brand)) {
+    const candidateRes = await fetchWhatMobilePage(`https://www.whatmobile.com.pk/${candidateSlug}`);
+    if (candidateRes && containsExactModel(candidateRes.title, model)) return candidateRes;
+  }
+  // Search brand coming-soon & active listing pages on WhatMobile
+  for (const listPath of [`Comingsoon_${brand}_Mobiles_Prices`, `${brand}_Mobiles_Prices`]) {
+    try {
+      const res = await fetch(`https://www.whatmobile.com.pk/${listPath}`, { headers: { 'user-agent': 'Mozilla/5.0' } });
+      if (!res.ok) continue;
+      const html = await res.text();
+      for (const m of html.matchAll(/<a[^>]*href="(\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)) {
+        const href = m[1];
+        const linkText = m[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        if (containsExactModel(linkText, model)) {
+          const found = await fetchWhatMobilePage(`https://www.whatmobile.com.pk${href}`);
+          if (found) return found;
+        }
+      }
+    } catch {
+      // continue
+    }
+  }
+  return null;
+}
+
+type PriceOyeResult = {
+  url: string;
+  pricePkr: number | null;
+  availability: 'InStock' | 'PreOrder' | 'OutOfStock';
+};
+
+async function checkPriceOyePakistan(model: string, brand: string, explicitUrl?: string): Promise<PriceOyeResult | null> {
+  const brandSlug = brand.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  const modelSlug = mobileSlugKey(model);
+  const candidateUrl = explicitUrl || `https://priceoye.pk/mobiles/${brandSlug}/${modelSlug}`;
+  try {
+    const res = await fetch(candidateUrl, { headers: { 'user-agent': 'Mozilla/5.0' } });
+    if (!res.ok) return null;
+    const html = await res.text();
+    for (const m of html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/gi)) {
+      try {
+        const obj = JSON.parse(m[1]);
+        if (obj['@type'] === 'Product' && containsExactModel(obj.name || '', model)) {
+          const offers = obj.offers || {};
+          const p = Number(offers.price ?? offers.Price);
+          const availRaw = String(offers.availability || '');
+          const availability: PriceOyeResult['availability'] = /PreOrder/i.test(availRaw)
+            ? 'PreOrder'
+            : /InStock/i.test(availRaw)
+            ? 'InStock'
+            : 'OutOfStock';
+          return {
+            url: candidateUrl,
+            pricePkr: Number.isFinite(p) && p > 0 ? p : null,
+            availability
+          };
+        }
+      } catch {
+        // ignore invalid json
+      }
+    }
+  } catch {
+    // ignore fetch failures
+  }
+  return null;
+}
+
+async function checkPakistanNewsLaunchDate(model: string, today: string): Promise<{ date: string; sourceUrl: string; headline: string } | null> {
+  try {
+    const q = `"${model}" Pakistan (launch OR launching OR release OR available)`;
+    const rssUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(q)}&hl=en-PK&gl=PK&ceid=PK:en`;
+    const res = await fetch(rssUrl, { headers: { 'user-agent': 'Mozilla/5.0' } });
+    if (!res.ok) return null;
+    const xml = await res.text();
+    for (const m of xml.matchAll(/<item>([\s\S]*?)<\/item>/gi)) {
+      const itemXml = m[1];
+      const title = (itemXml.match(/<title>([\s\S]*?)<\/title>/i)?.[1] || '').replace(/<!\[CDATA\[|\]\]>/g, '').trim();
+      const desc = (itemXml.match(/<description>([\s\S]*?)<\/description>/i)?.[1] || '').replace(/<[^>]+>/g, ' ').trim();
+      const link = (itemXml.match(/<link>([\s\S]*?)<\/link>/i)?.[1] || '').trim();
+      const combined = `${title} ${desc}`;
+      if (!containsExactModel(combined, model)) continue;
+      // Strictly require Pakistan market context (ignore China/India/Global launch stories)
+      if (!/\bpakistan\b/i.test(combined)) continue;
+      if (!/\b(launch(?:es|ing|ed)?|releas(?:e|ing|ed)|available\s+in\s+pakistan|sale\s+in\s+pakistan|arriving\s+in\s+pakistan)\b/i.test(combined)) continue;
+      if (/\bexpected\s+price\b/i.test(title) && !/\b(launch\s+date|launching\s+on|releases?\s+on)\b/i.test(combined)) continue;
+      const parsedDate = parseExplicitCalendarDate(combined);
+      if (parsedDate && parsedDate >= today) {
+        return { date: parsedDate, sourceUrl: link, headline: title };
+      }
+    }
+  } catch {
+    // ignore RSS errors
+  }
+  return null;
+}
+
 async function syncMoviesJsonIfPresent(upcoming: Release[], notifiedSet: Set<string>, tracked: TrackedStatus[], checkedAt: string) {
   try {
     const store = await readJson<any>('movies.json', null);
@@ -310,26 +549,29 @@ async function syncMoviesJsonIfPresent(upcoming: Release[], notifiedSet: Set<str
 
     let changed = false;
     for (const item of store.items) {
+      const isMobile = item.type === 'mobile';
       const isMovie = item.type === 'movie' && (item.seasonNumber === null || item.seasonNumber === undefined);
       const tmdbId = item.tmdbId ? Number(item.tmdbId) : null;
       const titleLower = (item.title || '').toLowerCase();
 
       const matchingReleases = upcoming
         .filter(r => {
+          if (isMobile) return r.kind === 'mobile_pk' && r.title.toLowerCase() === titleLower;
           if (tmdbId && r.url && r.url.includes(`/${isMovie ? 'movie' : 'tv'}/${tmdbId}`)) return true;
           return r.title.toLowerCase() === titleLower;
         })
         .sort((a, b) => {
           const d = a.date.localeCompare(b.date);
           if (d !== 0) return d;
-          const rank = (k: Release['kind']) => (k === 'season' || k === 'cinema' ? 0 : k === 'digital' ? 1 : 2);
+          const rank = (k: Release['kind']) => (k === 'season' || k === 'cinema' || k === 'mobile_pk' ? 0 : k === 'digital' ? 1 : 2);
           return rank(a.kind) - rank(b.kind);
         });
 
       const primary = matchingReleases[0];
-      const diag = tracked.find(
-        t => (tmdbId && t.tmdbId === tmdbId && t.kind === (isMovie ? 'movie' : 'tv')) || t.title.toLowerCase() === titleLower
-      );
+      const diag = tracked.find(t => {
+        if (isMobile) return t.kind === 'mobile' && t.title.toLowerCase() === titleLower;
+        return (tmdbId && t.tmdbId === tmdbId && t.kind === (isMovie ? 'movie' : 'tv')) || t.title.toLowerCase() === titleLower;
+      });
 
       if (primary) {
         const alertStages = {
@@ -356,10 +598,21 @@ async function syncMoviesJsonIfPresent(upcoming: Release[], notifiedSet: Set<str
       }
 
       if (diag) {
-        if (item.trackedStatus !== diag.status || item.latestKnownDate !== diag.latestDate || item.upcomingCount !== diag.upcomingCount) {
+        if (
+          item.trackedStatus !== diag.status ||
+          item.latestKnownDate !== diag.latestDate ||
+          item.upcomingCount !== diag.upcomingCount ||
+          (isMobile && (item.expectedPricePkr !== diag.expectedPricePkr || item.officialPricePkr !== diag.officialPricePkr || item.pakistanStatus !== diag.pakistanStatus))
+        ) {
           item.trackedStatus = diag.status;
           item.latestKnownDate = diag.latestDate;
           item.upcomingCount = diag.upcomingCount;
+          if (isMobile) {
+            item.expectedPricePkr = diag.expectedPricePkr ?? null;
+            item.officialPricePkr = diag.officialPricePkr ?? null;
+            item.pakistanStatus = diag.pakistanStatus;
+            if (diag.pakistanStatus === 'launched_pk') item.status = 'released';
+          }
           changed = true;
         }
       }
@@ -385,9 +638,9 @@ export async function checkReleases() {
   const today = new Date().toISOString().slice(0, 10);
   const found: Release[] = [];
   const tracked: TrackedStatus[] = [];
+  const immediateMobileAlerts: Array<{ key: string; title: string; body: string; tags: string; url: string; priority: 'high' | 'default' }> = [];
 
   for (const [idx, m] of (config.movies || []).entries()) {
-    // User preference: every tracked movie watches both theatrical and digital dates.
     m.releases = ['cinema', 'digital'];
     const movieId = await ensureCatalogId('movie', m);
     if (!movieId) {
@@ -448,7 +701,6 @@ export async function checkReleases() {
     }>(`/tv/${showId}`);
     if (info.name) show.title = info.name;
     const showTitle = show.title || show.name || `Series ${showId}`;
-    // Include Season 0 (Specials) as well as regular seasons.
     const available = (info.seasons || []).filter(s => s.season_number >= 0);
     const requests: SeasonRequest[] = show.seasons?.length
       ? show.seasons
@@ -513,13 +765,11 @@ export async function checkReleases() {
       await collectSeason(sn, seasonMeta.name, seasonMeta.air_date);
     }
 
-    // A show-level watch also alerts for future premieres, specials, and episodes of all listed seasons.
     for (const seasonMeta of available) {
       if (checkedSeasonNumbers.has(seasonMeta.season_number)) continue;
       await collectSeason(seasonMeta.season_number, seasonMeta.name, seasonMeta.air_date);
     }
 
-    // Fallback: if TMDB reports next_episode_to_air before season details update, capture it.
     if (info.next_episode_to_air?.air_date) {
       const nextEp = info.next_episode_to_air;
       const date = dateOnly(nextEp.air_date);
@@ -552,11 +802,107 @@ export async function checkReleases() {
     });
   }
 
-  // Write back TMDB-canonical season names and numbers alongside other B2 config.
+  // ---------- Check Tracked Mobiles (Pakistan Market Only) ----------
+  for (const [idx, mobile] of (config.mobiles || []).entries()) {
+    const modelName = (mobile.model || mobile.title || mobile.name || '').trim();
+    if (!modelName) continue;
+    const brand = inferMobileBrand(modelName, mobile.brand);
+    const slug = mobileSlugKey(modelName);
+    mobile.model = modelName;
+    mobile.brand = brand;
+    mobile.market = 'PK';
+
+    const [wm, po, pkNews] = await Promise.all([
+      resolveWhatMobileMobile(modelName, brand, mobile),
+      checkPriceOyePakistan(modelName, brand, mobile.priceoyeUrl),
+      checkPakistanNewsLaunchDate(modelName, today)
+    ]);
+
+    if (wm) {
+      mobile.whatmobileUrl = wm.url;
+      mobile.whatmobileSlug = wm.url.replace(/^https?:\/\/[^/]+\//, '');
+    }
+    if (po) {
+      mobile.priceoyeUrl = po.url;
+    }
+
+    const expectedPricePkr = wm?.expectedPricePkr ?? mobile.expectedPricePkr ?? null;
+    const officialPricePkr = po?.pricePkr ?? wm?.officialPricePkr ?? null;
+    const isLaunchedPk = Boolean((po && (po.availability === 'InStock' || po.availability === 'PreOrder')) || (wm && !wm.isComingSoon && wm.officialPricePkr));
+    const announcedLaunchDate = pkNews?.date || (mobile.launchDate && mobile.launchDate >= today ? mobile.launchDate : null);
+
+    mobile.expectedPricePkr = expectedPricePkr;
+    mobile.officialPricePkr = officialPricePkr;
+    mobile.launchDate = announcedLaunchDate;
+    mobile.pakistanStatus = isLaunchedPk ? 'launched_pk' : announcedLaunchDate ? 'announced' : 'coming_soon';
+
+    const primaryUrl = po?.url || wm?.url || `https://www.whatmobile.com.pk/${mobile.whatmobileSlug || buildWhatMobileCandidateSlugs(modelName, brand)[0]}`;
+    const priceLabel = officialPricePkr
+      ? `Rs. ${officialPricePkr.toLocaleString()}`
+      : expectedPricePkr
+      ? `Expected Rs. ${expectedPricePkr.toLocaleString()}`
+      : 'Price TBD';
+
+    if (announcedLaunchDate) {
+      found.push({
+        id: `mobile-pk-${slug}-${announcedLaunchDate}`,
+        title: modelName,
+        kind: 'mobile_pk',
+        date: announcedLaunchDate,
+        detail: `Pakistan Launch · ${priceLabel}`,
+        url: pkNews?.sourceUrl || primaryUrl
+      });
+    }
+
+    if (isLaunchedPk) {
+      const availLabel = po?.availability === 'PreOrder' ? 'Pre-Order Open in Pakistan' : 'Launched in Pakistan';
+      const alertKey = po?.availability === 'PreOrder' ? `mobile-pk-${slug}:preorder-pk` : `mobile-pk-${slug}:launched-pk`;
+      immediateMobileAlerts.push({
+        key: alertKey,
+        title: `${modelName} - ${availLabel}!`,
+        body: `${availLabel} (${priceLabel}).\nMarket: Pakistan (PK)\nSource: ${po ? 'PriceOye & WhatMobile PK' : 'WhatMobile PK'}`,
+        tags: 'iphone,flag_pk,tada',
+        url: primaryUrl,
+        priority: 'high'
+      });
+      if (!announcedLaunchDate) {
+        found.push({
+          id: `mobile-pk-${slug}-${today}`,
+          title: modelName,
+          kind: 'mobile_pk',
+          date: today,
+          detail: `${availLabel} · ${priceLabel}`,
+          url: primaryUrl
+        });
+      }
+    }
+
+    const statusText = isLaunchedPk
+      ? `${po?.availability === 'PreOrder' ? 'Pre-Order' : 'Available'} in Pakistan · ${priceLabel}`
+      : announcedLaunchDate
+      ? `PK Launch Announced (${announcedLaunchDate}) · ${priceLabel}`
+      : wm
+      ? `Coming Soon in Pakistan · ${priceLabel}`
+      : 'Tracking Pakistan Market (WhatMobile / PriceOye)';
+
+    console.log(`Mobile #${idx + 1} (${modelName} [PK]): ${statusText}`);
+    tracked.push({
+      title: modelName,
+      kind: 'mobile',
+      tmdbId: null,
+      upcomingCount: announcedLaunchDate || isLaunchedPk ? 1 : 0,
+      latestDate: announcedLaunchDate || (isLaunchedPk ? today : null),
+      status: statusText,
+      market: 'PK',
+      pakistanStatus: mobile.pakistanStatus,
+      expectedPricePkr,
+      officialPricePkr,
+      url: primaryUrl
+    });
+  }
+
   await writeJson('config.json', config);
 
-  // Keep all future releases (including > 30 days) so announced dates are tracked and shown in the app,
-  // alerted immediately when announced or updated, and reminded again at 30, 7, 3, and 0 (Today) days.
   const upcoming = [...new Map(found.filter(r => r.date >= today).map(r => [r.id, r])).values()]
     .sort((a, b) => a.date.localeCompare(b.date) || a.title.localeCompare(b.title));
 
@@ -566,7 +912,6 @@ export async function checkReleases() {
   }
 
   const already = new Set(state.notified || []);
-  // Migrate old one-shot IDs so the previous 7-day alert is not repeated as a 7-day stage.
   for (const release of upcoming) if (already.has(release.id)) already.add(`${release.id}:d7`);
 
   const stageKey = (id: string, stage: ReminderStage) =>
@@ -585,18 +930,36 @@ export async function checkReleases() {
     if (!ntfyTopic) {
       console.warn('ntfy notifications skipped: configure ntfy.topic in B2 config.json or NTFY_TOPIC env var.');
     } else {
+      for (const mAlert of immediateMobileAlerts) {
+        if (already.has(mAlert.key)) continue;
+        const response = await fetch(`${ntfyServer}/${encodeURIComponent(ntfyTopic)}`, {
+          method: 'POST',
+          headers: {
+            Title: sanitizeHeader(mAlert.title),
+            Tags: mAlert.tags,
+            Click: mAlert.url,
+            Priority: mAlert.priority
+          },
+          body: mAlert.body
+        });
+        if (!response.ok) throw new Error(`ntfy notification failed (${response.status})`);
+        already.add(mAlert.key);
+        alertsSent++;
+      }
+
       for (const { release: r, stage } of due) {
         const prev = previousByBase.get(releaseBaseKey(r.id));
         const isDateUpdated = Boolean(prev && prev.date !== r.date);
         const daysUntil = Math.round((Date.parse(`${r.date}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / 86_400_000);
+        const isMobile = r.kind === 'mobile_pk';
 
         const title =
           isDateUpdated
-            ? `${r.title} - Release Date Updated!`
+            ? `${r.title} - ${isMobile ? 'Pakistan ' : ''}Release Date Updated!`
             : stage === 'announced'
-            ? `${r.title} - Release Date Announced!`
+            ? `${r.title} - ${isMobile ? 'Pakistan ' : ''}Release Date Announced!`
             : stage === 0
-            ? `${r.title} - Releasing Today!`
+            ? `${r.title} - ${isMobile ? 'Launching in Pakistan Today!' : 'Releasing Today!'}`
             : `${r.title} - ${stage}-day reminder`;
 
         const body =
@@ -610,9 +973,11 @@ export async function checkReleases() {
 
         const tags =
           stage === 0
-            ? 'popcorn,tada,clapper'
+            ? (isMobile ? 'iphone,tada' : 'popcorn,tada,clapper')
             : isDateUpdated || stage === 'announced'
             ? 'loudspeaker,calendar'
+            : isMobile
+            ? 'iphone,calendar'
             : 'movie_camera,calendar';
 
         const response = await fetch(`${ntfyServer}/${encodeURIComponent(ntfyTopic)}`, {
@@ -636,6 +1001,6 @@ export async function checkReleases() {
   const next: State = { checkedAt, releases: upcoming, notified: [...already].slice(-5000), tracked };
   await writeJson('state.json', next);
   await syncMoviesJsonIfPresent(upcoming, already, tracked, checkedAt);
-  console.log(`Checked ${config.movies?.length || 0} movies and ${config.shows?.length || 0} shows; ${upcoming.length} upcoming releases, ${alertsSent} reminder-stage alerts sent.`);
+  console.log(`Checked ${config.movies?.length || 0} movies, ${config.shows?.length || 0} shows, and ${config.mobiles?.length || 0} PK mobiles; ${upcoming.length} upcoming releases, ${alertsSent} alerts sent.`);
   return next;
 }

@@ -50,7 +50,7 @@
       <div>
         <div class="eyebrow">Your personal release calendar</div>
         <h1>Release Radar</h1>
-        <p>Cinema premieres, digital drops, seasons, specials, and episodes — including all announced dates beyond 30 days.</p>
+        <p>Cinema premieres, digital drops, seasons, episodes, and Pakistan mobile launches — including all announced dates beyond 30 days.</p>
       </div>
       <div class="actions">
         <button class="btn" id="checkBtn" type="button">Check Releases Now</button>
@@ -136,13 +136,15 @@
       }
       wrap.style.display = 'block';
       box.innerHTML = tracked.map(t => {
-        const tmdbUrl = t.tmdbId ? `https://www.themoviedb.org/${t.kind}/${t.tmdbId}` : '';
+        const extUrl = t.url || (t.tmdbId ? `https://www.themoviedb.org/${t.kind}/${t.tmdbId}` : '');
+        const kindTitle = t.kind === 'tv' ? 'TV Series' : t.kind === 'mobile' ? 'Mobile (PK)' : 'Movie';
+        const linkLabel = t.kind === 'mobile' ? 'WhatMobile / PK ↗' : 'TMDB ↗';
         return `<div class="tracked-row">
           <div>
             <div class="title" style="font-size:15px">${esc(t.title)}</div>
-            <div class="tracked-meta">${t.kind === 'tv' ? 'TV Series' : 'Movie'} · ${esc(t.status)}${t.tmdbId ? ` · TMDB #${t.tmdbId}` : ''}</div>
+            <div class="tracked-meta">${kindTitle} · ${esc(t.status)}${t.tmdbId ? ` · TMDB #${t.tmdbId}` : ''}</div>
           </div>
-          ${tmdbUrl ? `<a class="link" href="${tmdbUrl}" target="_blank" rel="noreferrer">TMDB ↗</a>` : ''}
+          ${extUrl ? `<a class="link" href="${esc(extUrl)}" target="_blank" rel="noreferrer">${linkLabel}</a>` : ''}
         </div>`;
       }).join('');
     }
@@ -154,7 +156,7 @@
       document.querySelector('#list').innerHTML = rows.length
         ? rows.map(r => {
             const d = diffDays(r.date, todayStr);
-            const kindLabel = r.kind === 'episode' ? 'Episode' : r.kind === 'season' ? 'Season' : r.kind === 'cinema' ? 'Cinema' : 'Digital';
+            const kindLabel = r.kind === 'episode' ? 'Episode' : r.kind === 'season' ? 'Season' : r.kind === 'cinema' ? 'Cinema' : r.kind === 'mobile_pk' ? 'Mobile PK' : 'Digital';
             return `<article class="card">
               <div>
                 <div class="date">${formatDate(r.date, todayStr)}</div>

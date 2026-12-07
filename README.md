@@ -1,6 +1,6 @@
 # Movie & Episode Release Radar
 
-A private, B2-backed watchlist that checks movie **cinema and digital** release dates plus TV season premieres and episode air dates every day. It tracks **all upcoming releases (including dates announced more than 30 days in advance)**, sends instant [ntfy](https://ntfy.sh) alerts when dates are announced or updated, and provides a dashboard with **All Upcoming**, **Beyond 30 days**, **Next 30 days**, **Next 7 days**, **Next 3 days**, and **Today** views.
+A private, B2-backed watchlist that checks movie **cinema and digital** release dates plus TV season premieres and episode air dates every day, plus upcoming mobile phone releases strictly for the **Pakistan (`PK`) market** via WhatMobile PK, PriceOye PK, and Pakistan tech news. It tracks **all upcoming releases (including dates announced more than 30 days in advance)**, sends instant [ntfy](https://ntfy.sh) alerts when dates are announced or updated, and provides a dashboard with **All Upcoming**, **Beyond 30 days**, **Next 30 days**, **Next 7 days**, **Next 3 days**, and **Today** views.
 
 ## How it works
 
